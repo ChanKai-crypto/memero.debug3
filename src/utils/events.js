@@ -23,7 +23,7 @@ function send(c, data) {
   try { c.res.write("data: " + JSON.stringify(data) + "\n\n"); } catch (e) { /* connexion fermée */ }
 }
 
-function publish(type, { userId = null, origin = null } = {}) {
+function publishNow(type, userId, origin) {
   const data = { type, at: Date.now() };
   if (userId) data.scope = "user";
   for (const c of clients) {
@@ -31,6 +31,38 @@ function publish(type, { userId = null, origin = null } = {}) {
     if (userId && String(c.userId) !== String(userId)) continue;
     send(c, data);
   }
+}
+
+// Regroupement : pendant l'import d'un arbre, chaque quiz/parcours
+// enregistré envoyait un message à TOUS les sites ouverts, qui relisaient
+// aussitôt la liste complète des quiz (plusieurs Mo), des dizaines de
+// fois : le serveur saturait pendant l'import. Désormais les messages d'un
+// même type sont regroupés : un seul part ~2 s après le dernier changement
+// (au plus tard 6 s après le premier).
+const QUIET_MS = 2000;
+const MAX_WAIT_MS = 6000;
+const pending = new Map(); // clé type|compte -> { type, userId, origin, first, timer }
+
+function flush(key) {
+  const p = pending.get(key);
+  if (!p) return;
+  pending.delete(key);
+  clearTimeout(p.timer);
+  publishNow(p.type, p.userId, p.origin);
+}
+
+function publish(type, { userId = null, origin = null } = {}) {
+  const key = type + "|" + (userId || "");
+  const now = Date.now();
+  const p = pending.get(key);
+  if (p) {
+    // Changements venus de sites différents : on prévient tout le monde.
+    if (p.origin !== origin) p.origin = null;
+    clearTimeout(p.timer);
+    p.timer = setTimeout(() => flush(key), Math.max(0, Math.min(QUIET_MS, p.first + MAX_WAIT_MS - now)));
+    return;
+  }
+  pending.set(key, { type, userId, origin, first: now, timer: setTimeout(() => flush(key), QUIET_MS) });
 }
 
 function publishUser(userId, type, origin) {

@@ -1,4 +1,20 @@
 const rateLimit = require("express-rate-limit");
+const { verifyToken } = require("../utils/auth");
+
+// Un compte administrateur (jeton valide avec le rôle « admin ») n'est pas
+// soumis à la limite générale : l'import ou la réorganisation d'un arbre
+// enchaîne légitimement des centaines de requêtes, et la limite de 120 par
+// minute les bloquait (erreurs 429 puis nouvelles tentatives retardées).
+function isAdminRequest(req) {
+  const header = req.headers.authorization || "";
+  if (!header.startsWith("Bearer ")) return false;
+  try {
+    const payload = verifyToken(header.slice(7));
+    return !!payload && payload.role === "admin";
+  } catch (e) {
+    return false;
+  }
+}
 
 /**
  * Limite de débit sur les routes sensibles à la force brute (connexion,
@@ -28,7 +44,8 @@ const generalLimiter = rateLimit({
   limit: 120,
   standardHeaders: true,
   legacyHeaders: false,
+  skip: isAdminRequest,
   message: { error: "Trop de requêtes. Réessaie dans un instant." },
 });
 
-module.exports = { authLimiter, generalLimiter };
+module.exports = { authLimiter, generalLimiter, isAdminRequest };

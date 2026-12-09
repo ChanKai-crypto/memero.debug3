@@ -394,24 +394,59 @@ async function getQuizIdsInOfficialPlaylists() {
 // l'état change réellement.
 async function refreshHiddenQuizzes() {
   const shouldHide = await getQuizIdsInOfficialPlaylists();
-  const { data, error } = await supabase.from("quizzes").select("id, hidden");
-  throwIfError(error, "refreshHiddenQuizzes:list");
+  // Lecture par pages : Supabase ne renvoie que 1000 lignes par requête,
+  // au-delà les quiz suivants n'étaient jamais cachés/montrés.
+  const rows = [];
+  const PAGE = 1000;
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase.from("quizzes").select("id, hidden").order("id", { ascending: true }).range(from, from + PAGE - 1);
+    throwIfError(error, "refreshHiddenQuizzes:list");
+    rows.push(...(data || []));
+    if (!data || data.length < PAGE) break;
+  }
   const toHide = [];
   const toShow = [];
-  (data || []).forEach((q) => {
+  rows.forEach((q) => {
     const want = shouldHide.has(String(q.id));
     if (want && !q.hidden) toHide.push(q.id);
     else if (!want && q.hidden) toShow.push(q.id);
   });
-  if (toHide.length) {
-    const { error: e1 } = await supabase.from("quizzes").update({ hidden: true }).in("id", toHide);
+  // Par paquets de 200 : une très longue liste d'id dépasse la taille d'adresse permise.
+  for (let i = 0; i < toHide.length; i += 200) {
+    const { error: e1 } = await supabase.from("quizzes").update({ hidden: true }).in("id", toHide.slice(i, i + 200));
     throwIfError(e1, "refreshHiddenQuizzes:hide");
   }
-  if (toShow.length) {
-    const { error: e2 } = await supabase.from("quizzes").update({ hidden: false }).in("id", toShow);
+  for (let i = 0; i < toShow.length; i += 200) {
+    const { error: e2 } = await supabase.from("quizzes").update({ hidden: false }).in("id", toShow.slice(i, i + 200));
     throwIfError(e2, "refreshHiddenQuizzes:show");
   }
   return { hidden: toHide.length, shown: toShow.length };
+}
+
+// Recalcul « quiz cachés » regroupé et en arrière-plan. Avant, CHAQUE
+// modification de parcours attendait ce recalcul complet (lecture de tous
+// les parcours officiels + de tous les quiz) avant de répondre : pendant
+// l'import d'un arbre (des dizaines de modifications d'affilée), cela
+// s'ajoutait à chaque requête. Désormais la réponse part tout de suite,
+// et un seul recalcul a lieu ~1,5 s après la dernière modification.
+let hiddenTimer = null;
+let hiddenRunning = false;
+let hiddenAgain = false;
+function scheduleRefreshHidden(delayMs) {
+  clearTimeout(hiddenTimer);
+  hiddenTimer = setTimeout(runRefreshHidden, delayMs == null ? 1500 : delayMs);
+}
+async function runRefreshHidden() {
+  if (hiddenRunning) { hiddenAgain = true; return; }
+  hiddenRunning = true;
+  try {
+    await refreshHiddenQuizzes();
+  } catch (e) {
+    console.warn("[quiz cachés] recalcul impossible :", e.message);
+  } finally {
+    hiddenRunning = false;
+    if (hiddenAgain) { hiddenAgain = false; scheduleRefreshHidden(500); }
+  }
 }
 
 // Vue admin : TOUS les parcours (y compris privés), avec le pseudo du
@@ -463,8 +498,55 @@ async function setPlaylistFields(playlistId, patch) {
     .maybeSingle();
   throwIfError(error, "setPlaylistFields");
   if (!data) return null;
-  await refreshHiddenQuizzes();
+  scheduleRefreshHidden();
   return { playlist: toPublicPlaylist(data), ownerUsername: data.owner_username };
+}
+
+// Enregistre directement un parcours officiel (création ou mise à jour)
+// depuis l'admin : nom, quiz, unités, types de questions, ligne et position
+// en UNE requête. Avant, l'import d'un arbre passait par la synchronisation
+// complète de tous les parcours du compte puis attendait (en relisant la
+// liste entière toutes les 2 s) que le parcours arrive sur le serveur.
+// Un parcours existant garde son propriétaire ; un nouveau appartient à
+// l'admin qui l'enregistre.
+async function upsertAdminPlaylist(playlistId, body, user) {
+  const { data: existing, error: getErr } = await supabase.from("playlists").select("id").eq("id", playlistId).maybeSingle();
+  throwIfError(getErr, "upsertAdminPlaylist:get");
+  const row = { updated_at: new Date().toISOString(), official: true };
+  if (body.name !== undefined) row.name = String(body.name || "Nouveau parcours").slice(0, 200);
+  if (Array.isArray(body.quizIds)) row.quiz_ids = body.quizIds.map(String).slice(0, 400);
+  if (Array.isArray(body.units)) row.units = cleanUnits(body.units);
+  if (Object.prototype.hasOwnProperty.call(body, "questionTypes")) row.question_types = cleanQuestionTypes(body.questionTypes);
+  if (Object.prototype.hasOwnProperty.call(body, "learnSectionId")) row.learn_section_id = body.learnSectionId || null;
+  if (Number.isFinite(body.learnSectionOrder)) row.learn_section_order = body.learnSectionOrder;
+  if (body.language !== undefined) row.language = body.language || null;
+  if (body.instructionLanguage !== undefined) row.instruction_language = body.instructionLanguage || null;
+  const write = (r) => existing
+    ? supabase.from("playlists").update(r).eq("id", playlistId).select().maybeSingle()
+    : supabase.from("playlists").insert({
+        id: playlistId,
+        owner_id: user.id,
+        owner_username: user.username || null,
+        private: false,
+        guided: false,
+        path_type: "linear",
+        sections: [],
+        created_at: new Date().toISOString(),
+        quiz_ids: [],
+        name: "Nouveau parcours",
+        learn_section_order: 0,
+        ...r,
+      }).select().single();
+  let { data, error } = await write(row);
+  // Colonnes « units » / « question_types » pas encore créées par les migrations : on enregistre sans elles.
+  if (error && /units|question_types/i.test(error.message || "")) {
+    const r2 = { ...row };
+    delete r2.units; delete r2.question_types;
+    ({ data, error } = await write(r2));
+  }
+  throwIfError(error, "upsertAdminPlaylist");
+  scheduleRefreshHidden();
+  return data ? { ...toPublicPlaylist(data), ownerUsername: data.owner_username } : null;
 }
 
 // Supprime un parcours — un DELETE direct par id, maintenant que les
@@ -476,7 +558,7 @@ async function deletePlaylist(playlistId, deletedBy) {
   const { data, error } = await supabase.from("playlists").delete().eq("id", playlistId).select();
   throwIfError(error, "deletePlaylist");
   const removed = (data || []).length > 0;
-  if (removed) await refreshHiddenQuizzes();
+  if (removed) scheduleRefreshHidden();
   return removed;
 }
 
@@ -602,7 +684,7 @@ async function replaceUserPlaylists(userId, username, playlists, deletedIds) {
     throwIfError(delError, "replaceUserPlaylists:delete");
   }
 
-  await refreshHiddenQuizzes();
+  scheduleRefreshHidden();
   return getUserPlaylists(userId);
 }
 
@@ -818,6 +900,8 @@ module.exports = {
   deletePlaylist,
   getQuizIdsInOfficialPlaylists,
   refreshHiddenQuizzes,
+  scheduleRefreshHidden,
+  upsertAdminPlaylist,
   getUserPlaylists,
   replaceUserPlaylists,
   getQuizById,

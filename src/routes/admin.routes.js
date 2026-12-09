@@ -143,6 +143,20 @@ router.patch("/playlists/:id", async (req, res, next) => {
   }
 });
 
+// PUT /api/admin/playlists/:id  { name, quizIds, units, questionTypes?, learnSectionId?, learnSectionOrder?, language?, instructionLanguage? }
+// Crée ou met à jour un parcours officiel en une seule requête (import d'arbre).
+router.put("/playlists/:id", async (req, res, next) => {
+  try {
+    const id = String(req.params.id || "");
+    if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return res.status(400).json({ error: "Identifiant de parcours invalide." });
+    const playlist = await db.upsertAdminPlaylist(id, req.body || {}, req.user);
+    if (!playlist) return res.status(404).json({ error: "Parcours introuvable." });
+    res.json({ playlist });
+  } catch (e) {
+    next(e);
+  }
+});
+
 // === Arbres (un par thème : sujet + style visuel) ===
 // Fonds proposés pour un arbre (l'app les traduit en dégradés).
 const LEARN_TREE_BACKGROUNDS = ["default", "foret", "ocean", "desert", "nuit", "aurore", "ardoise"];

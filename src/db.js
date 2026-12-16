@@ -4,9 +4,11 @@
  * aucun fichier de routes n'a besoin de changer si on rebascule un jour.
  */
 const { createClient } = require("@supabase/supabase-js");
+const { cachedFetch, memo } = require("./utils/dbCache");
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
   auth: { persistSession: false },
+  global: { fetch: cachedFetch },
 });
 
 if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
@@ -58,6 +60,7 @@ async function restoreTrash(trashId) {
   if (!table) throw new Error("Ce type d'élément ne peut pas être restauré automatiquement.");
   const { error: upErr } = await supabase.from(table).upsert(item.data, { onConflict: "id" });
   throwIfError(upErr, "restoreTrash:upsert");
+  if (item.kind === "quiz") await forgetQuiz(item.item_id);
   await supabase.from("deleted_items").update({ restored_at: new Date().toISOString() }).eq("id", trashId);
   if (item.kind === "quiz" || item.kind === "playlist") await refreshHiddenQuizzes();
   return item;
@@ -705,6 +708,7 @@ async function createQuiz(quiz) {
 async function updateQuiz(id, patch) {
   const { data, error } = await supabase.from("quizzes").update(patch).eq("id", id).select().single();
   throwIfError(error, "updateQuiz");
+  await forgetQuiz(id);
   return data;
 }
 
@@ -715,23 +719,57 @@ async function deleteQuiz(id, deletedBy) {
   throwIfError(error, "deleteQuiz");
 }
 
-async function listQuizzes() {
-  // Supabase renvoie au maximum 1000 lignes par requête : au-delà, des quiz
-  // "disparaissaient" de la liste (et le site les croyait supprimés).
-  const all = [];
-  const PAGE = 1000;
+// La liste des quiz est gardée en mémoire. À chaque relecture on ne demande à
+// Supabase qu'un index léger, puis le contenu des SEULS quiz nouveaux ou
+// modifiés (pendant un import, on ne recharge plus toute la table).
+const quizStore = new Map(); // id -> ligne complète
+let quizStoreSince = 0;
+let quizQueue = Promise.resolve(); // une opération à la fois sur quizStore
+
+function inQuizQueue(fn) {
+  const result = quizQueue.then(fn);
+  quizQueue = result.catch(() => {});
+  return result;
+}
+function forgetQuiz(id) {
+  return inQuizQueue(() => quizStore.delete(String(id)));
+}
+const quizStamp = (q) => [q.updated_at, q.hidden, q.official].join("|");
+
+async function syncQuizzes() {
+  // Rechargement complet une fois par jour (modifications faites à la main).
+  if (Date.now() - quizStoreSince > 24 * 60 * 60 * 1000) {
+    quizStore.clear();
+    quizStoreSince = Date.now();
+  }
+  const index = [];
+  const PAGE = 1000; // maximum de lignes par requête Supabase
   for (let from = 0; ; from += PAGE) {
     const { data, error } = await supabase
       .from("quizzes")
-      .select("*")
+      .select("id, updated_at, hidden, official")
       .order("created_at", { ascending: false })
       .order("id", { ascending: true })
       .range(from, from + PAGE - 1);
-    throwIfError(error, "listQuizzes");
-    all.push(...(data || []));
+    throwIfError(error, "listQuizzes:index");
+    index.push(...(data || []));
     if (!data || data.length < PAGE) break;
   }
-  return all;
+  const changed = index
+    .filter((q) => !quizStore.has(String(q.id)) || quizStamp(quizStore.get(String(q.id))) !== quizStamp(q))
+    .map((q) => q.id);
+  for (let i = 0; i < changed.length; i += 100) {
+    const { data, error } = await supabase.from("quizzes").select("*").in("id", changed.slice(i, i + 100));
+    throwIfError(error, "listQuizzes:rows");
+    (data || []).forEach((row) => quizStore.set(String(row.id), row));
+  }
+  const alive = new Set(index.map((q) => String(q.id)));
+  for (const id of quizStore.keys()) if (!alive.has(id)) quizStore.delete(id);
+  return index.map((q) => quizStore.get(String(q.id))).filter(Boolean).map((row) => ({ ...row }));
+}
+
+function listQuizzes() {
+  return inQuizQueue(syncQuizzes);
 }
 
 // === Arbres (un par thème : sujet + style visuel) ===
@@ -882,8 +920,8 @@ module.exports = {
   deleteUser,
   listUsers,
   getUserByStripeCustomerId,
-  listLeaderboard,
-  listOfficialScores,
+  listLeaderboard: memo(listLeaderboard, 60 * 60 * 1000),
+  listOfficialScores: memo(listOfficialScores, 60 * 60 * 1000),
   listPublicPlaylists,
   listAllPlaylistsAdmin,
   setPlaylistFields,

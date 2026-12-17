@@ -699,17 +699,35 @@ async function getQuizById(id) {
   return data;
 }
 
-async function createQuiz(quiz) {
-  const { data, error } = await supabase.from("quizzes").insert(quiz).select().single();
-  throwIfError(error, "createQuiz");
-  return data;
+// Écriture "légère" : Supabase ne renvoie pas le texte (raw/config) qu'on vient
+// de lui envoyer. On le garde tel quel en mémoire : un import n'est donc
+// quasiment jamais relu depuis la base (trafic sortant minime).
+const QUIZ_LIGHT =
+  "id, owner_id, owner_username, title, difficulty, format, language, instruction_language, premium_only, official, hidden, created_at, updated_at";
+
+// Colonnes lourdes à demander seulement si on ne les connaît pas déjà.
+function quizColumns(known) {
+  return [QUIZ_LIGHT, ...["raw", "config"].filter((k) => known[k] === undefined)].join(", ");
 }
 
-async function updateQuiz(id, patch) {
-  const { data, error } = await supabase.from("quizzes").update(patch).eq("id", id).select().single();
-  throwIfError(error, "updateQuiz");
-  await forgetQuiz(id);
-  return data;
+async function createQuiz(quiz) {
+  const { data, error } = await supabase.from("quizzes").insert(quiz).select(quizColumns(quiz)).single();
+  throwIfError(error, "createQuiz");
+  const row = { ...quiz, ...data };
+  await inQuizQueue(() => quizStore.set(String(row.id), row));
+  return { ...row };
+}
+
+function updateQuiz(id, patch) {
+  // Dans la file : aucune relecture de la liste ne peut se glisser au milieu.
+  return inQuizQueue(async () => {
+    const known = { ...quizStore.get(String(id)), ...patch };
+    const { data, error } = await supabase.from("quizzes").update(patch).eq("id", id).select(quizColumns(known)).single();
+    throwIfError(error, "updateQuiz");
+    const row = { ...known, ...data };
+    quizStore.set(String(id), row);
+    return { ...row };
+  });
 }
 
 async function deleteQuiz(id, deletedBy) {
@@ -723,7 +741,7 @@ async function deleteQuiz(id, deletedBy) {
 // Supabase qu'un index léger, puis le contenu des SEULS quiz nouveaux ou
 // modifiés (pendant un import, on ne recharge plus toute la table).
 const quizStore = new Map(); // id -> ligne complète
-let quizStoreSince = 0;
+let quizStoreSince = Date.now();
 let quizQueue = Promise.resolve(); // une opération à la fois sur quizStore
 
 function inQuizQueue(fn) {
@@ -770,6 +788,24 @@ async function syncQuizzes() {
 
 function listQuizzes() {
   return inQuizQueue(syncQuizzes);
+}
+
+// Liste SANS le contenu (raw) : le site ne charge le texte d'un quiz qu'à
+// l'ouverture (voir getQuizRaw). rawLength permet de savoir qu'il existe et de
+// détecter un changement ; updated_at sert déjà de version.
+async function listQuizzesLight() {
+  const rows = await listQuizzes();
+  return rows.map(({ raw, ...rest }) => ({ ...rest, rawLength: typeof raw === "string" ? raw.length : 0 }));
+}
+
+// Contenu d'un seul quiz : lu en mémoire (quizStore), Supabase seulement en secours.
+async function getQuizRaw(id) {
+  await inQuizQueue(async () => {});
+  const hit = quizStore.get(String(id));
+  if (hit && typeof hit.raw === "string") return hit;
+  const row = await getQuizById(id);
+  if (row) await inQuizQueue(() => quizStore.set(String(row.id), row));
+  return row ? { ...row } : null;
 }
 
 // === Arbres (un par thème : sujet + style visuel) ===
@@ -947,6 +983,8 @@ module.exports = {
   updateQuiz,
   deleteQuiz,
   listQuizzes,
+  listQuizzesLight,
+  getQuizRaw,
   listTrash,
   restoreTrash,
   listCustomSkins,

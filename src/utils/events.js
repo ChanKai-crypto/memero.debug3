@@ -41,6 +41,18 @@ function publishNow(type, userId, origin) {
 // (au plus tard 6 s après le premier).
 const QUIET_MS = 2000;
 const MAX_WAIT_MS = 6000;
+// Les changements de quiz et de parcours font relire à chaque site ouvert
+// la liste complète des quiz (plus de 5 000 quiz, ~14 Mo). Pendant un gros
+// import (des centaines de parcours, 15 à 20 minutes), un message toutes
+// les 6 s faisait relire cette liste des centaines de fois : serveur saturé
+// et quota de trafic Supabase consommé. Pour ces types-là, on attend que
+// l'import se calme (20 s sans changement, au plus 2 minutes).
+const HEAVY = { quizzes: 1, "public-playlists": 1, learn: 1 };
+const HEAVY_QUIET_MS = 20000;
+const HEAVY_MAX_WAIT_MS = 120000;
+function waits(type) {
+  return HEAVY[type] ? [HEAVY_QUIET_MS, HEAVY_MAX_WAIT_MS] : [QUIET_MS, MAX_WAIT_MS];
+}
 const pending = new Map(); // clé type|compte -> { type, userId, origin, first, timer }
 
 function flush(key) {
@@ -59,10 +71,11 @@ function publish(type, { userId = null, origin = null } = {}) {
     // Changements venus de sites différents : on prévient tout le monde.
     if (p.origin !== origin) p.origin = null;
     clearTimeout(p.timer);
-    p.timer = setTimeout(() => flush(key), Math.max(0, Math.min(QUIET_MS, p.first + MAX_WAIT_MS - now)));
+    const [q, mx] = waits(type);
+    p.timer = setTimeout(() => flush(key), Math.max(0, Math.min(q, p.first + mx - now)));
     return;
   }
-  pending.set(key, { type, userId, origin, first: now, timer: setTimeout(() => flush(key), QUIET_MS) });
+  pending.set(key, { type, userId, origin, first: now, timer: setTimeout(() => flush(key), waits(type)[0]) });
 }
 
 function publishUser(userId, type, origin) {

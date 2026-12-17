@@ -92,7 +92,11 @@ function stream(req, res) {
   send(c, { type: "hello", user: !!userId });
   // Battement régulier : garde la connexion ouverte à travers les proxys.
   const beat = setInterval(() => { try { res.write(": ping\n\n"); } catch (e) {} }, 25000);
-  req.on("close", () => { clearInterval(beat); clients.delete(c); });
+  // Une connexion en direct ne reste jamais ouverte plus de 10 minutes : un
+  // onglet oublié ne garde plus le serveur éveillé jour et nuit. Le site
+  // (s'il est utilisé) se reconnecte tout seul.
+  const maxLife = setTimeout(() => { try { res.end(); } catch (e) {} }, 10 * 60 * 1000);
+  req.on("close", () => { clearInterval(beat); clearTimeout(maxLife); clients.delete(c); });
 }
 
 /**

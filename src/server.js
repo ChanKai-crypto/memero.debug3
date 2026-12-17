@@ -2,6 +2,7 @@ require("dotenv").config();
 const path = require("path");
 const express = require("express");
 const cors = require("cors");
+const compression = require("compression");
 const { authLimiter, generalLimiter } = require("./middleware/rateLimit");
 
 const authRoutes = require("./routes/auth.routes");
@@ -37,6 +38,24 @@ app.use(
 // vérifier la signature d'authenticité — il doit donc être monté AVANT le
 // express.json() global ci-dessous, avec son propre middleware express.raw().
 app.use("/api/billing/webhook", express.raw({ type: "application/json" }));
+
+// Réponses compressées (gzip) : les grosses listes JSON (quiz, parcours,
+// arbres) pèsent 5 à 10 fois moins à envoyer -> beaucoup moins de trafic
+// sortant. Jamais pour /api/events (le direct doit partir tout de suite).
+app.use(
+  compression({
+    filter: (req, res) => (req.path === "/api/events" ? false : compression.filter(req, res)),
+  })
+);
+
+// Lectures : le navigateur garde la réponse et redemande seulement « est-ce
+// que ça a changé ? » (ETag). Si rien n'a changé, le serveur répond 304,
+// sans renvoyer les données.
+app.use("/api", (req, res, next) => {
+  if (req.method === "GET" && req.path !== "/events") res.set("Cache-Control", "private, no-cache");
+  next();
+});
+app.set("etag", "weak");
 
 app.use(express.json({ limit: "3mb" })); // 3mb pour laisser passer les photos de profil en base64
 

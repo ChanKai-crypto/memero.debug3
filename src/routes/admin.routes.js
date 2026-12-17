@@ -352,10 +352,83 @@ router.delete("/playlists/:id", async (req, res, next) => {
 });
 
 // GET /api/admin/quizzes (tous, y compris premiumOnly, sans restriction)
+// ?light=1 : sans le texte des quiz (raw), remplacé par son empreinte
+// rawHash (SHA-1 du texte sans espaces autour). L'import s'en sert pour
+// savoir ce qui a changé sans télécharger tous les quiz.
+const nodeCrypto = require("crypto");
+const rawHashCache = new Map(); // id -> { stamp, hash }
+function rawHashOf(row) {
+  const stamp = String(row.updated_at || "") + "|" + (typeof row.raw === "string" ? row.raw.length : -1);
+  const hit = rawHashCache.get(String(row.id));
+  if (hit && hit.stamp === stamp) return hit.hash;
+  const hash = nodeCrypto.createHash("sha1").update(String(row.raw || "").trim(), "utf8").digest("hex");
+  rawHashCache.set(String(row.id), { stamp, hash });
+  return hash;
+}
 router.get("/quizzes", async (req, res, next) => {
   try {
     const rows = await db.listQuizzes();
+    if (req.query.light) {
+      return res.json({
+        quizzes: rows.map((row) => {
+          const { raw, config, ...rest } = toPublicQuiz(row);
+          return { ...rest, rawHash: rawHashOf(row) };
+        }),
+      });
+    }
     res.json({ quizzes: rows.map(toPublicQuiz) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// POST /api/admin/quizzes/bulk  { items: [{ id?, title, raw, language,
+//   instructionLanguage, difficulty?, format?, premiumOnly?, config? }] }
+// Crée ou met à jour plusieurs quiz officiels en UNE requête. La réponse ne
+// contient que les id (pas le texte) : trafic sortant quasi nul.
+router.post("/quizzes/bulk", async (req, res, next) => {
+  try {
+    const items = Array.isArray(req.body && req.body.items) ? req.body.items.slice(0, 500) : [];
+    const { cleanConfig } = require("./quizzes.routes");
+    const now = new Date().toISOString();
+    const results = new Array(items.length);
+    let i = 0;
+    async function worker() {
+      while (i < items.length) {
+        const k = i++;
+        const it = items[k] || {};
+        try {
+          if (!it.title || typeof it.raw !== "string") throw new Error("Titre et contenu requis.");
+          const base = {
+            title: String(it.title).slice(0, 200),
+            raw: it.raw,
+            language: it.language || null,
+            instruction_language: it.instructionLanguage || it.language || null,
+            official: true,
+          };
+          if (it.config) base.config = cleanConfig(it.config);
+          let row;
+          if (it.id) {
+            row = await db.updateQuiz(it.id, { ...base, updated_at: now });
+          } else {
+            row = await db.createQuiz({
+              ...base,
+              owner_id: req.user.id,
+              owner_username: req.user.username,
+              difficulty: it.difficulty || "moyen",
+              format: it.format || "pairs",
+              config: base.config || {},
+              premium_only: !!it.premiumOnly,
+            });
+          }
+          results[k] = { id: row.id };
+        } catch (e) {
+          results[k] = { error: (e && e.message) || String(e) };
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(8, items.length) }, worker));
+    res.json({ results });
   } catch (e) {
     next(e);
   }

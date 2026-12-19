@@ -622,6 +622,27 @@ router.post("/trash/:id/restore", async (req, res, next) => {
   }
 });
 
+// DELETE /api/admin/trash : vide toute la corbeille (définitif)
+router.delete("/trash", async (req, res, next) => {
+  try {
+    const removed = await db.purgeTrash(null);
+    res.json({ ok: true, removed });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// DELETE /api/admin/trash/:id : supprime définitivement un élément de la corbeille
+router.delete("/trash/:id", async (req, res, next) => {
+  try {
+    const removed = await db.purgeTrash([req.params.id]);
+    if (!removed) return res.status(404).json({ error: "Élément introuvable dans la corbeille." });
+    res.json({ ok: true, removed });
+  } catch (e) {
+    next(e);
+  }
+});
+
 /* ------------------------------------------------------------- Réductions */
 const D = require("../utils/discounts");
 const PLAN_IDS = ["bas", "standard", "plus"];

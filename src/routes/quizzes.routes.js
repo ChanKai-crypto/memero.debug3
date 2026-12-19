@@ -39,7 +39,24 @@ router.get("/", authenticate(false), async (req, res, next) => {
       return { ...quiz, locked: false };
     });
 
-    res.json({ quizzes: list });
+    // Synchronisation incrémentale : ?since=<horodatage renvoyé la fois d'avant>.
+    // Au lieu de renvoyer TOUS les quiz avec leur texte (plus de 5 000 quiz,
+    // ~14 Mo, ~3 Mo compressés) à chaque relecture, on ne renvoie que les quiz
+    // modifiés depuis, plus un index léger (id, date, caché, officiel, verrouillé)
+    // qui permet au site de voir les suppressions et les changements d'état.
+    // Sans ?since (ou un site ancien), la réponse complète est inchangée.
+    const ms = (v) => { const t = Date.parse(v); return Number.isFinite(t) ? t : 0; };
+    const stamp = list.reduce((m, q) => Math.max(m, ms(q.updatedAt), ms(q.createdAt)), 0);
+    const since = Number(req.query.since);
+    if (Number.isFinite(since) && since > 0) {
+      const MARGIN = 5000; // deux enregistrements dans la même seconde
+      const changed = list.filter((q) => Math.max(ms(q.updatedAt), ms(q.createdAt)) > since - MARGIN);
+      // [id, date en ms, drapeaux : 1 = caché, 2 = officiel, 4 = verrouillé]
+      const index = list.map((q) => [q.id, ms(q.updatedAt) || ms(q.createdAt), (q.hidden ? 1 : 0) | (q.official ? 2 : 0) | (q.locked ? 4 : 0)]);
+      return res.json({ delta: true, stamp, quizzes: changed, index });
+    }
+
+    res.json({ quizzes: list, stamp });
   } catch (e) {
     next(e);
   }

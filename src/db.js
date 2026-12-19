@@ -51,6 +51,16 @@ async function listTrash(limit) {
   return data || [];
 }
 
+// Vide la corbeille : supprime définitivement les copies (toutes, ou
+// seulement celles dont l'id est donné). Renvoie le nombre supprimé.
+async function purgeTrash(ids) {
+  let q = supabase.from("deleted_items").delete({ count: "exact" });
+  q = Array.isArray(ids) ? q.in("id", ids) : q.not("id", "is", null);
+  const { error, count } = await q;
+  throwIfError(error, "purgeTrash");
+  return count || 0;
+}
+
 const TRASH_TABLE = { quiz: "quizzes", playlist: "playlists", learn_tree: "learn_trees", learn_section: "learn_sections", custom_skin: "custom_skins", user: "users", discount: "discounts" };
 async function restoreTrash(trashId) {
   const { data: item, error } = await supabase.from("deleted_items").select("*").eq("id", trashId).maybeSingle();
@@ -987,6 +997,7 @@ module.exports = {
   getQuizRaw,
   listTrash,
   restoreTrash,
+  purgeTrash,
   listCustomSkins,
   getCustomSkinImage,
   upsertCustomSkin,
